@@ -124,28 +124,58 @@ def equivalent(h, tool, depth_cap=60):
 def rand_word(rng, alphabet, maxlen):
     return tuple(rng.choice(alphabet) for _ in range(rng.randint(1, maxlen)))
 
-def run_strategy(tool, strategy, budget, seed, maxlen=12, batch=3, committee=5, pool=300):
-    """Returns per-probe-count curve: list of (probes, exact, heldout_word_acc)."""
+def pick_random(ctx):
+    return [rand_word(ctx.rng, ctx.tool.alphabet, ctx.maxlen) for _ in range(ctx.batch)]
+
+def pick_disagree(ctx):
+    rng, tool = ctx.rng, ctx.tool
+    com = [learn(ctx.traces, tool.alphabet, random.Random(rng.random())) for _ in range(ctx.committee)]
+    cands = {rand_word(rng, tool.alphabet, ctx.maxlen) for _ in range(ctx.pool)}
+    cands = sorted(w for w in cands if w not in ctx.prefixes)
+    score = lambda w: len({predict(h, w) for h in com})
+    rng.shuffle(cands); cands.sort(key=score, reverse=True)
+    return cands[:ctx.batch]
+
+def pick_conformance(ctx):
+    """W-method words (one extra state tolerated) from the current hypothesis; committee disagreement
+    while the hypothesis is incomplete or its suite is exhausted."""
+    from conformance import complete, w_suite
+    h = ctx.hyp
+    if h is not None and complete(h, ctx.tool.alphabet):
+        words = [w for w in w_suite(h, ctx.tool.alphabet, 1) if w not in ctx.prefixes]
+        if words:
+            return words[:ctx.batch]
+    return pick_disagree(ctx)
+
+# the first pick on an empty trace set is always random (nothing to learn from yet)
+STRATEGIES = {"random": pick_random, "disagree": pick_disagree, "conformance": pick_conformance}
+
+class _Ctx:
+    def __init__(self, **kw): self.__dict__.update(kw)
+
+def run_strategy(tool, strategy, budget, seed, maxlen=12, batch=3, committee=5, pool=300, info=None):
+    """Returns per-probe-count curve: list of (probes, exact, heldout_word_acc).
+    info (dict, optional) receives first_cex: probe count at which the previous hypothesis,
+    defined on a probe word, first predicted its output wrongly (None if never)."""
     rng = random.Random(seed)
     held = [rand_word(random.Random(10_000 + i), tool.alphabet, maxlen) for i in range(300)]
     truth = {w: tool.run(w) for w in held}; tool.calls = 0
-    traces, prefixes, curve = {}, set(), []
+    traces, prefixes, curve, h = {}, set(), [], None
+    if info is not None: info["first_cex"] = None
     def ask(w):
-        traces[w] = tool.run(w)
+        out = tool.run(w)
+        if info is not None and info["first_cex"] is None and h is not None:
+            p = predict(h, w)
+            if "?" not in p and p != out: info["first_cex"] = tool.calls
+        traces[w] = out
         for i in range(1, len(w) + 1): prefixes.add(w[:i])
+    ctx = _Ctx(tool=tool, rng=rng, traces=traces, prefixes=prefixes, maxlen=maxlen,
+               batch=batch, committee=committee, pool=pool, hyp=None)
     while tool.calls < budget:
-        if strategy == "random" or not traces:
-            picks = [rand_word(rng, tool.alphabet, maxlen) for _ in range(batch)]
-        else:
-            com = [learn(traces, tool.alphabet, random.Random(rng.random())) for _ in range(committee)]
-            cands = {rand_word(rng, tool.alphabet, maxlen) for _ in range(pool)}
-            cands = sorted(w for w in cands if w not in prefixes)
-            score = lambda w: len({predict(h, w) for h in com})
-            rng.shuffle(cands); cands.sort(key=score, reverse=True)
-            picks = cands[:batch]
+        picks = pick_random(ctx) if not traces else STRATEGIES[strategy](ctx)
         for w in picks:
             if w not in traces: ask(w)
-        h = learn(traces, tool.alphabet)
+        h = ctx.hyp = learn(traces, tool.alphabet)
         acc = sum(predict(h, w) == truth[w] for w in held) / len(held)
         curve.append((tool.calls, equivalent(h, tool), acc))
     return curve
