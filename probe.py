@@ -153,10 +153,16 @@ STRATEGIES = {"random": pick_random, "disagree": pick_disagree, "conformance": p
 class _Ctx:
     def __init__(self, **kw): self.__dict__.update(kw)
 
+# active learners that drive the tool themselves (e.g. L*, registered by lstar.py):
+# name -> f(tool, budget, seed, maxlen, info) returning the same curve as run_strategy
+ACTIVE_LEARNERS = {}
+
 def run_strategy(tool, strategy, budget, seed, maxlen=12, batch=3, committee=5, pool=300, info=None):
     """Returns per-probe-count curve: list of (probes, exact, heldout_word_acc).
     info (dict, optional) receives first_cex: probe count at which the previous hypothesis,
     defined on a probe word, first predicted its output wrongly (None if never)."""
+    if strategy in ACTIVE_LEARNERS:
+        return ACTIVE_LEARNERS[strategy](tool, budget, seed, maxlen, info)
     rng = random.Random(seed)
     held = [rand_word(random.Random(10_000 + i), tool.alphabet, maxlen) for i in range(300)]
     truth = {w: tool.run(w) for w in held}; tool.calls = 0
